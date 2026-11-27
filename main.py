@@ -59,6 +59,30 @@ GOLD = (240, 190, 40)
 PURPLE = (150, 70, 220)
 CYAN = (70, 220, 255)
 
+# كاش محدود للنصوص والأسطح المتكررة لتجنب إعادة إنشائها كل إطار.
+_TEXT_SURFACE_CACHE = {}
+_EFFECT_SURFACE_CACHE = {}
+
+def cached_text(font, text, color):
+    key = (id(font), str(text), tuple(color))
+    surf = _TEXT_SURFACE_CACHE.get(key)
+    if surf is None:
+        surf = font.render(str(text), True, color)
+        if len(_TEXT_SURFACE_CACHE) >= 512:
+            _TEXT_SURFACE_CACHE.clear()
+        _TEXT_SURFACE_CACHE[key] = surf
+    return surf
+
+def cached_effect_surface(key, size, draw_callback):
+    surf = _EFFECT_SURFACE_CACHE.get(key)
+    if surf is None:
+        surf = pygame.Surface(size, pygame.SRCALPHA)
+        draw_callback(surf)
+        if len(_EFFECT_SURFACE_CACHE) >= 64:
+            _EFFECT_SURFACE_CACHE.clear()
+        _EFFECT_SURFACE_CACHE[key] = surf
+    return surf
+
 WORLD_WIDTH = 35000
 GROUND_Y = 570
 
@@ -415,23 +439,29 @@ class Player:
                 cx = int(hb.centerx - camera_x)
                 cy = int(hb.centery - camera_y)
                 rad = max(hb.width, hb.height) // 2 + 18
-                shield_surf = pygame.Surface((rad * 2 + 8, rad * 2 + 8), pygame.SRCALPHA)
-                pygame.draw.circle(shield_surf, (70, 220, 255, 65), (rad + 4, rad + 4), rad)
-                pygame.draw.circle(shield_surf, (255, 230, 90, 210), (rad + 4, rad + 4), rad, 3)
+                shield_surf = cached_effect_surface(
+                    ("shield", rad), (rad * 2 + 8, rad * 2 + 8),
+                    lambda target: (
+                        pygame.draw.circle(target, (70, 220, 255, 65), (rad + 4, rad + 4), rad),
+                        pygame.draw.circle(target, (255, 230, 90, 210), (rad + 4, rad + 4), rad, 3),
+                    ),
+                )
                 surface.blit(shield_surf, (cx - rad - 4, cy - rad - 4))
 
 
 def draw_legendary_effect(player):
     if player.legendary_timer <= 0: return
-    darkness = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
-    darkness.fill((25, 5, 5, 160)) 
+    darkness = cached_effect_surface(("legendary_darkness", WIDTH, HEIGHT), (WIDTH, HEIGHT),
+                                     lambda target: target.fill((25, 5, 5, 160)))
     screen.blit(darkness, (0, 0))
     px = int(player.x - camera_x + 25)
     py = int(player.y - camera_y + 45)
     radius = 120
-    glow = pygame.Surface((radius * 2, radius * 2), pygame.SRCALPHA)
-    pygame.draw.circle(glow, (255, 60, 0, 50), (radius, radius), radius)      
-    pygame.draw.circle(glow, (255, 20, 0, 90), (radius, radius), radius // 2) 
+    glow = cached_effect_surface(("legendary_glow", radius), (radius * 2, radius * 2),
+                                 lambda target: (
+                                     pygame.draw.circle(target, (255, 60, 0, 50), (radius, radius), radius),
+                                     pygame.draw.circle(target, (255, 20, 0, 90), (radius, radius), radius // 2),
+                                 ))
     screen.blit(glow, (px - radius, py - radius))
 
     if player.legendary_phase >= 1 and player.legendary_timer > 0:
@@ -576,8 +606,8 @@ def draw_pause_button_and_overlay(paused, settings):
     if not paused:
         return
 
-    veil = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
-    veil.fill((10, 14, 24, 195))
+    veil = cached_effect_surface(("pause_veil", WIDTH, HEIGHT), (WIDTH, HEIGHT),
+                                 lambda target: target.fill((10, 14, 24, 195)))
     screen.blit(veil, (0, 0))
 
     panel = pygame.Rect(WIDTH // 2 - 220, HEIGHT // 2 - 140, 440, 290)
@@ -1080,6 +1110,8 @@ while running:
 
         update_min_x = player.x - ACTIVE_UPDATE_BEHIND
         update_max_x = player.x + ACTIVE_UPDATE_AHEAD
+        # احسب صندوق اللاعب مرة واحدة بدلاً من إعادة إنشائه لكل عدو.
+        player_rect_for_enemies = player.get_hitbox()
 
         for enemy in enemies:
             enemy_busy = (
@@ -1108,10 +1140,9 @@ while running:
                     enemy.arrow_cooldown = 115 if enemy.enemy_type == "guard" else 90
 
             if enemy.is_alive() and enemy.state != "dead":
-                player_rect = player.get_hitbox()
                 enemy_rect = pygame.Rect(enemy.x, enemy.y, enemy.width, enemy.height)
 
-                if player_rect.colliderect(enemy_rect) and player.shield_timer <= 0:
+                if player_rect_for_enemies.colliderect(enemy_rect) and player.shield_timer <= 0:
                     current_time = time.time()
                     if current_time - player.last_hit_time > 0.5:
                         if current_time - player.last_hit_time > 2.0:
@@ -1242,7 +1273,9 @@ while running:
     target_camera_y = (player.y + player.height // 2 - HEIGHT // 2)
     camera_y += (target_camera_y - camera_y) * 0.1
 
-    world.draw(screen, camera_x, camera_y)
+    # تم إيقاف رسم العالم هنا لأن stage_layout.draw يبدأ بـ screen.fill()
+    # ويمسح كل ما رسمه world.draw قبل ذلك في نفس الإطار؛ كان ذلك يستهلك
+    # وقت المعالج دون أن يظهر على الشاشة. لم نحذف العالم أو ملفاته.
     stage_layout.draw(screen, camera_x, camera_y)
 
     draw_min_x = camera_x - DRAW_MARGIN_X
@@ -1266,21 +1299,21 @@ while running:
     ]
     for idx, line in enumerate(hud_lines):
         color = RED if idx == 4 else (GOLD if idx == 5 else WHITE)
-        screen.blit(font.render(fix_text(line), True, color), (20, 20 + idx * 30))
+        screen.blit(cached_text(font, fix_text(line), color), (20, 20 + idx * 30))
 
     for i in range(player.max_lives):
         draw_heart_icon(screen, 38 + i * 38, 188, 28, filled=(i < player.lives))
 
     coins_label = f"العملات: {game_progress['coins']}" if game_settings.get("language", "ar") == "ar" else f"COINS: {game_progress['coins']}"
-    screen.blit(font.render(fix_text(coins_label), True, GOLD), (20, 215))
+    screen.blit(cached_text(font, fix_text(coins_label), GOLD), (20, 215))
     if game_progress.get("spear_unlocked", False):
         ammo_label = f"السهام: {game_progress.get('arrow_ammo', 0)}" if game_settings.get("language", "ar") == "ar" else f"ARROWS: {game_progress.get('arrow_ammo', 0)}"
-        screen.blit(font.render(fix_text(ammo_label), True, GOLD), (20, 305))
+        screen.blit(cached_text(font, fix_text(ammo_label), GOLD), (20, 305))
 
     if player.shield_timer > 0:
         sec_left = math.ceil(player.shield_timer / 60.0)
         shield_label = f"الدرع: {sec_left}ث" if game_settings.get("language", "ar") == "ar" else f"SHIELD: {sec_left}s"
-        screen.blit(font.render(fix_text(shield_label), True, CYAN), (20, 245))
+        screen.blit(cached_text(font, fix_text(shield_label), CYAN), (20, 245))
 
     for spear in spear_projectiles:
         pygame.draw.line(screen, (210, 190, 140), (int(spear["x"] - camera_x), int(spear["y"] - camera_y)), (int(spear["x"] + 38 - camera_x), int(spear["y"] - camera_y)), 5)
@@ -1296,7 +1329,7 @@ while running:
         ready_label = f"القاضية بعد: {ready_left}ث" if game_settings.get("language", "ar") == "ar" else f"ULTIMATE: {ready_left}s"
     else:
         ready_label = "القاضية جاهزة" if game_settings.get("language", "ar") == "ar" else "ULTIMATE READY"
-    screen.blit(font.render(fix_text(ready_label), True, GOLD), (20, 275))
+    screen.blit(cached_text(font, fix_text(ready_label), GOLD), (20, 275))
     draw_pause_button_and_overlay(paused, game_settings)
 
     present(screen)

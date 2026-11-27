@@ -2,7 +2,10 @@ import pygame
 import math
 import random
 
+from collections import defaultdict
+
 GROUND_Y = 570
+_HAZARD_ALPHA_CACHE = {}
 
 class StageLayout:
     def __init__(self, stage=1):
@@ -119,6 +122,8 @@ class StageLayout:
             10: self.build_stage10, 11: self.build_stage11, 12: self.build_stage12
         }
         builders[self.stage]()
+        self._rebuild_platform_index()
+        self._rebuild_hazard_index()
 
     def build_stage1(self):
         self.add_plat(0, GROUND_Y, 3000, 800)
@@ -483,15 +488,95 @@ class StageLayout:
             self.add_haz(x + 140, GROUND_Y - 340, 90, 260, "guillotine_blade", phase=i * 500)
         self.add_plat(31500, GROUND_Y, 3500, 800)
 
+    # فهرس مكاني للمنصات الثابتة: يفحص فقط المنصات القريبة من اللاعب
+    # بدلاً من المرور على جميع منصات المرحلة في كل إطار.
+    _PLATFORM_BUCKET_SIZE = 512
+
+    def _rebuild_platform_index(self):
+        buckets = defaultdict(list)
+        dynamic_ids = {id(rect) for rect in self.dynamic_plat_rects}
+        for platform in self.platforms:
+            if id(platform) in dynamic_ids or platform.width <= 0:
+                continue
+            first = platform.left // self._PLATFORM_BUCKET_SIZE
+            last = max(platform.left, platform.right - 1) // self._PLATFORM_BUCKET_SIZE
+            for bucket in range(first, last + 1):
+                buckets[bucket].append(platform)
+        self._static_platform_buckets = dict(buckets)
+        self._platform_order = {id(p): i for i, p in enumerate(self.platforms)}
+
+    def _platforms_near_x(self, min_x, max_x):
+        buckets = getattr(self, "_static_platform_buckets", {})
+        first = int(min_x // self._PLATFORM_BUCKET_SIZE)
+        last = int(max_x // self._PLATFORM_BUCKET_SIZE)
+        found = {}
+        for bucket in range(first, last + 1):
+            for platform in buckets.get(bucket, ()):
+                found[id(platform)] = platform
+        return found.values()
+
+    # فهرس مكاني للفخاخ: لا نفحص كل فخ في المرحلة أثناء المشي أو الرسم.
+    # تمتد تغطية كل فخ حول موقعه الأساسي لاستيعاب حركة الفخاخ المتحركة.
+    _HAZARD_BUCKET_SIZE = 512
+
+    def _rebuild_hazard_index(self):
+        buckets = defaultdict(list)
+        self._hazard_order = {id(h): i for i, h in enumerate(self.hazards)}
+        self._hazard_priority = {}
+        for index, hazard in enumerate(self.hazards):
+            rect = hazard.get("rect")
+            if rect is None:
+                continue
+            left = min(rect.left, hazard.get("base_x", rect.left) - 1000)
+            right = max(rect.right, hazard.get("base_x", rect.left) + rect.w + 450)
+            first = int(left // self._HAZARD_BUCKET_SIZE)
+            last = int(right // self._HAZARD_BUCKET_SIZE)
+            for bucket in range(first, last + 1):
+                buckets[bucket].append(index)
+            if hazard.get("triggered", False) or hazard.get("fallen", False) or hazard.get("type") == "lantern":
+                self._hazard_priority[id(hazard)] = hazard
+        self._hazard_buckets = dict(buckets)
+
+    def _hazards_near_x(self, min_x, max_x, include_priority=True):
+        buckets = getattr(self, "_hazard_buckets", {})
+        first = int(min_x // self._HAZARD_BUCKET_SIZE)
+        last = int(max_x // self._HAZARD_BUCKET_SIZE)
+        indices = set()
+        for bucket in range(first, last + 1):
+            indices.update(buckets.get(bucket, ()))
+        selected = [self.hazards[i] for i in sorted(indices) if i < len(self.hazards)]
+        if include_priority:
+            selected_ids = {id(h) for h in selected}
+            selected.extend(h for key, h in self._hazard_priority.items() if key not in selected_ids)
+        return selected
+
+    def _platforms_at_x(self, x):
+        # مسار سريع لاستعلامات العدو المتكررة: قطاع واحد بلا إنشاء dict/list.
+        bucket = int(x // self._PLATFORM_BUCKET_SIZE)
+        for platform in getattr(self, "_static_platform_buckets", {}).get(bucket, ()):
+            if platform.left <= x <= platform.right:
+                yield platform
+        for platform in self.dynamic_plat_rects:
+            if platform.left <= x <= platform.right:
+                yield platform
+
+    def has_safe_ground(self, probe_x, feet_y):
+        # نفس شروط فحص العدو الأصلية، لكن دون إنشاء قائمة مؤقتة كل إطار.
+        for platform in self._platforms_at_x(probe_x):
+            if (platform.width > 0
+                    and feet_y - 50 <= platform.top <= feet_y + 65):
+                return True
+        return False
+
     def get_valid_x(self, x, y, width, height, vel_x):
         test_rect = pygame.Rect(int(x), int(y + 10), int(width), int(height - 20))
         hit_wall = False
         min_x = x - 120
         max_x = x + width + 120
-        for p in self.platforms:
+        for p in self._platforms_near_x(min_x, max_x):
             if p.right < min_x or p.left > max_x:
                 continue
-            if p.width <= 0 or p in self.bridge_rects or p in self.dynamic_plat_rects:
+            if p.width <= 0:
                 continue
             if test_rect.colliderect(p):
                 hit_wall = True
@@ -504,12 +589,13 @@ class StageLayout:
         feet_y = entity_y + object_height
         ground_y = GROUND_Y + 2000
 
-        for p in self.platforms:
-            if p.width <= 0 or p.right < center_x or p.left > center_x:
+        # المنصات الثابتة من قطاع واحد والمنصات المتحركة مباشرة، دون
+        # إنشاء قائمة candidates جديدة لكل عدو في كل إطار.
+        for p in self._platforms_at_x(center_x):
+            if p.width <= 0:
                 continue
-            if feet_y <= p.top + 44:
-                if p.top < ground_y:
-                    ground_y = p.top
+            if feet_y <= p.top + 44 and p.top < ground_y:
+                ground_y = p.top
         return ground_y
 
     def check_hazards(self, player):
@@ -604,7 +690,7 @@ class StageLayout:
         active_min_x = player.x - 1000
         active_max_x = player.x + 1500
 
-        for h in self.hazards:
+        for h in self._hazards_near_x(active_min_x, active_max_x, include_priority=True):
             htype = h["type"]
             rect = h["rect"]
             must_keep_updating = (
@@ -612,6 +698,8 @@ class StageLayout:
                 or h.get("fallen", False)
                 or htype == "lantern"
             )
+            if must_keep_updating:
+                self._hazard_priority[id(h)] = h
             if not must_keep_updating:
                 ref_left = min(rect.left, h["base_x"] - 850)
                 ref_right = max(rect.right, h["base_x"] + rect.w + 450)
@@ -862,15 +950,18 @@ class StageLayout:
                 pygame.draw.circle(screen, eye_col, (640, 90), 36)
                 pygame.draw.circle(screen, (0, 0, 0), (640, 90), 14)
 
-        for p in self.platforms:
-            if p.width <= 0 or p in self.dynamic_plat_rects:
+        visible_platforms = list(self._platforms_near_x(cam_x - 50, cam_x + 1330))
+        visible_platforms.sort(key=lambda p: getattr(self, "_platform_order", {}).get(id(p), 0))
+        dynamic_ids = {id(p) for p in self.dynamic_plat_rects}
+        for p in visible_platforms:
+            if p.width <= 0 or id(p) in dynamic_ids:
                 continue
             r = pygame.Rect(int(p.x - cam_x), int(p.y - cam_y), p.width, p.height)
             if r.right > 0 and r.left < 1280:
                 pygame.draw.rect(screen, plat_col, r)
                 pygame.draw.rect(screen, top_col, (r.x, r.y, r.width, min(18, r.height)))
 
-        for h in self.hazards:
+        for h in self._hazards_near_x(cam_x - 150, cam_x + 1580, include_priority=True):
             htype = h["type"]
             rect = h["rect"]
             rx, ry = int(rect.x - cam_x), int(rect.y - cam_y)
@@ -898,8 +989,16 @@ class StageLayout:
             elif htype == "swing_arm":
                 pygame.draw.rect(screen, (180, 110, 40), (rx, ry, rect.w, rect.h), border_radius=8)
             elif htype in ["water_current", "wind_zone", "zero_gravity", "inverted_corridor", "insanity_pulse"]:
-                s = pygame.Surface((min(rect.w, 1280), min(rect.h, 720)), pygame.SRCALPHA)
-                s.fill((120, 200, 255, 35) if htype != "insanity_pulse" else (255, 0, 80, 45))
+                size = (min(rect.w, 1280), min(rect.h, 720))
+                tint = (120, 200, 255, 35) if htype != "insanity_pulse" else (255, 0, 80, 45)
+                cache_key = (size, tint)
+                s = _HAZARD_ALPHA_CACHE.get(cache_key)
+                if s is None:
+                    s = pygame.Surface(size, pygame.SRCALPHA)
+                    s.fill(tint)
+                    if len(_HAZARD_ALPHA_CACHE) >= 96:
+                        _HAZARD_ALPHA_CACHE.clear()
+                    _HAZARD_ALPHA_CACHE[cache_key] = s
                 screen.blit(s, (max(0, rx), max(0, ry)))
             elif htype in ["sea_plant", "stone_hand", "giant_ribs", "abyss_tendril"]:
                 col = (20, 0, 35) if htype == "abyss_tendril" else (60, 160, 90)
@@ -958,11 +1057,13 @@ class StageLayout:
         valid_ids = {id(rect) for rect in self.platforms}
         self.bridge_rects = [r for r in self.bridge_rects if id(r) in valid_ids]
         self.dynamic_plat_rects = [r for r in self.dynamic_plat_rects if id(r) in valid_ids]
+        self._rebuild_platform_index()
 
         self.hazards = [
             h for h in self.hazards
             if h.get("rect") is not None and h["rect"].right >= cutoff_x
         ]
+        self._rebuild_hazard_index()
         self.trees = [t for t in self.trees if t.get("x", cutoff_x) >= cutoff_x]
         self.acid_pools = [r for r in self.acid_pools if r.right >= cutoff_x]
         self.mountains = [

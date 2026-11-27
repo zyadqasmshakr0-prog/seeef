@@ -209,7 +209,9 @@ class Enemy:
         move_x = 0
         dist_x = player_x - self.x
         dist_y = player_y - self.y
-        dist_to_player = math.hypot(dist_x, dist_y)
+        # المقارنة بالمسافة المربعة تتجنب استدعاء sqrt عبر hypot
+        # لكل عدو في كل إطار، مع الحفاظ على نفس نطاقات الرؤية والهجوم.
+        dist_to_player_sq = dist_x * dist_x + dist_y * dist_y
 
         # الانتظار حتى تنتهي حركة تلقي الضربة
         if self.state == "hit":
@@ -227,9 +229,9 @@ class Enemy:
             player_is_reachable = abs(dist_y) < 160  # هل اللاعب على الأرض وليس فوق جبل؟
             
             # 1. الحالة الأولى: اللاعب في النطاق ويمكن الوصول إليه (هجوم ومطاردة)
-            if dist_to_player <= self.sight_range and player_is_reachable:
+            if dist_to_player_sq <= self.sight_range * self.sight_range and player_is_reachable:
                 self.disguised = False
-                if dist_to_player <= self.attack_range:
+                if dist_to_player_sq <= self.attack_range * self.attack_range:
                     if self.attack_cooldown <= 0:
                         self.state = "attack"
                         if "attack" in self.animations:
@@ -258,14 +260,7 @@ class Enemy:
                 direction = 1 if intended_dx > 0 else -1
                 probe_x = self.x + self.width + 4 if direction > 0 else self.x - 4
                 feet_y = self.y + self.height
-                safe_ground = any(
-                    platform.width > 0
-                    and platform not in stage_layout.bridge_rects
-                    and platform not in stage_layout.dynamic_plat_rects
-                    and platform.left <= probe_x <= platform.right
-                    and feet_y - 50 <= platform.top <= feet_y + 65
-                    for platform in stage_layout.platforms
-                )
+                safe_ground = stage_layout.has_safe_ground(probe_x, feet_y)
                 if not safe_ground:
                     move_x = 0
                     self.vel_x = 0
